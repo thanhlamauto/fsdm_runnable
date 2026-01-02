@@ -1,4 +1,4 @@
-DIR="/scratch/gigi/fsddpm/"
+DIR="/workspace/fsddpm/"
 
 import os
 def mkdirs(path):

@@ -13,7 +13,7 @@ import os.path as osp
 from utils.path import set_folder, mkdirs
 
 import random
-import  model.set_diffusion.dist_util
+from . import dist_util
 import wandb
 
 from .nn import mean_flat
@@ -173,11 +173,15 @@ def conditional_sampling(args, model, loader, steps, num_samples=100, mode="outd
             else:
                 out = model.sample_conditional(x_set, ns)
                 c = out["c"]
-
-            c = c.unsqueeze(1) # attention here
-            # repeat k element n times
-            c = th.repeat_interleave(c, ns, dim=1)
-            c = c.view(-1, c.size(-2), c.size(-1))
+                # Expand context for each sample in the set
+                c = c.unsqueeze(1)
+                c = th.repeat_interleave(c, ns, dim=1)
+                # For film/bias mode: 2D context (batch*ns, hidden_dim)
+                # For lag mode: 3D context (batch*ns, num_patches, hidden_dim)
+                if args.mode_conditioning in ["film", "bias", None, "None"]:
+                    c = c.view(-1, c.size(-1))  # 2D
+                else:
+                    c = c.view(-1, c.size(-2), c.size(-1))  # 3D for lag
 
             sample_fn = (
                 model.diffusion.p_sample_loop
@@ -467,11 +471,10 @@ class TrainLoop:
 
         if resume_checkpoint:
             self.resume_step = parse_resume_step_from_filename(resume_checkpoint)
-            if dist.get_rank() == 0:
-                logger.log(f"loading model from checkpoint: {resume_checkpoint}...")
-                self.model.load_state_dict(
-                        resume_checkpoint, map_location="cuda"
-                )
+            logger.log(f"loading model from checkpoint: {resume_checkpoint}...")
+            self.model.load_state_dict(
+                dist_util.load_state_dict(resume_checkpoint, map_location="cuda")
+            )
 
         # dist_util.sync_params(self.model.parameters())
 
@@ -481,12 +484,11 @@ class TrainLoop:
         main_checkpoint = find_resume_checkpoint() or self.resume_checkpoint
         ema_checkpoint = find_ema_checkpoint(main_checkpoint, self.resume_step, rate)
         if ema_checkpoint:
-            if dist.get_rank() == 0:
-                logger.log(f"loading EMA from checkpoint: {ema_checkpoint}...")
-                state_dict = th.load_state_dict(
-                    ema_checkpoint, map_location="cuda"
-                )
-                ema_params = self.mp_trainer.state_dict_to_master_params(state_dict)
+            logger.log(f"loading EMA from checkpoint: {ema_checkpoint}...")
+            state_dict = dist_util.load_state_dict(
+                ema_checkpoint, map_location="cuda"
+            )
+            ema_params = self.mp_trainer.state_dict_to_master_params(state_dict)
         return ema_params
 
     def _load_optimizer_state(self):
@@ -496,7 +498,7 @@ class TrainLoop:
         )
         if bf.exists(opt_checkpoint):
             logger.log(f"loading optimizer state from checkpoint: {opt_checkpoint}")
-            state_dict = th.load_state_dict(
+            state_dict = dist_util.load_state_dict(
                 opt_checkpoint, map_location="cuda"
             )
             self.opt.load_state_dict(state_dict)
