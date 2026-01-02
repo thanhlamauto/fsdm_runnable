@@ -140,3 +140,10 @@ _img/
 *.png
 
 *.gif
+data/
+*.pyc
+__pycache__/
+*.pt
+*.npz
+wandb/
+.ipynb_checkpoints/

@@ -1,4 +1,3 @@
-from asyncore import write
 import copy
 import functools
 import os
@@ -15,6 +14,7 @@ from utils.path import set_folder, mkdirs
 
 import random
 import  model.set_diffusion.dist_util
+import wandb
 
 from .nn import mean_flat
 from . import logger
@@ -22,10 +22,76 @@ from .fp16_util import MixedPrecisionTrainer
 from .nn import update_ema
 from .resample import LossAwareSampler, UniformSampler
 
+# FID calculation imports
+from pytorch_fid import fid_score
+from pytorch_fid.inception import InceptionV3
+from scipy import linalg
+
 # For ImageNet experiments, this was a good default value.
 # We found that the lg_loss_scale quickly climbed to
 # 20-21 within the first ~1K steps of training.
 INITIAL_LOG_LOSS_SCALE = 20.0
+
+# Global inception model for FID calculation
+_inception_model = None
+
+def get_inception_model(device):
+    """Get or create InceptionV3 model for FID calculation."""
+    global _inception_model
+    if _inception_model is None:
+        block_idx = InceptionV3.BLOCK_INDEX_BY_DIM[2048]
+        _inception_model = InceptionV3([block_idx]).to(device)
+        _inception_model.eval()
+    return _inception_model
+
+
+def get_activations(images, model, batch_size=50, device='cuda'):
+    """Calculate activations of the pool_3 layer for all images."""
+    model.eval()
+
+    # images should be in range [0, 1] and shape (N, C, H, W)
+    if images.shape[2] < 75 or images.shape[3] < 75:
+        # Resize small images to 299x299 for Inception
+        images = th.nn.functional.interpolate(images, size=(299, 299), mode='bilinear', align_corners=False)
+
+    n_batches = (len(images) + batch_size - 1) // batch_size
+    activations = []
+
+    with th.no_grad():
+        for i in range(n_batches):
+            start = i * batch_size
+            end = min(start + batch_size, len(images))
+            batch = images[start:end].to(device)
+            pred = model(batch)[0]
+            if pred.size(2) != 1 or pred.size(3) != 1:
+                pred = th.nn.functional.adaptive_avg_pool2d(pred, output_size=(1, 1))
+            activations.append(pred.squeeze(-1).squeeze(-1).cpu().numpy())
+
+    return np.concatenate(activations, axis=0)
+
+
+def calculate_fid(real_activations, fake_activations):
+    """Calculate FID between two sets of activations."""
+    mu1 = np.mean(real_activations, axis=0)
+    sigma1 = np.cov(real_activations, rowvar=False)
+    mu2 = np.mean(fake_activations, axis=0)
+    sigma2 = np.cov(fake_activations, rowvar=False)
+
+    diff = mu1 - mu2
+
+    # Product might be almost singular
+    covmean, _ = linalg.sqrtm(sigma1.dot(sigma2), disp=False)
+    if not np.isfinite(covmean).all():
+        offset = np.eye(sigma1.shape[0]) * 1e-6
+        covmean = linalg.sqrtm((sigma1 + offset).dot(sigma2 + offset))
+
+    # Numerical error might give slight imaginary component
+    if np.iscomplexobj(covmean):
+        covmean = covmean.real
+
+    tr_covmean = np.trace(covmean)
+
+    return float(diff.dot(diff) + np.trace(sigma1) + np.trace(sigma2) - 2 * tr_covmean)
 
 
 def r(x):
@@ -81,7 +147,9 @@ def conditional_sampling(args, model, loader, steps, num_samples=100, mode="outd
     logger.log("sampling starting...")
     all_images = []
     all_conditioning_images = []
-    
+    all_images_tensor = []  # For FID calculation
+    all_cond_tensor = []    # For FID calculation
+
     bs = args.batch_size
     if mode == "outdistro":
         bs = args.batch_size_eval
@@ -105,7 +173,7 @@ def conditional_sampling(args, model, loader, steps, num_samples=100, mode="outd
             else:
                 out = model.sample_conditional(x_set, ns)
                 c = out["c"]
-            
+
             c = c.unsqueeze(1) # attention here
             # repeat k element n times
             c = th.repeat_interleave(c, ns, dim=1)
@@ -116,7 +184,7 @@ def conditional_sampling(args, model, loader, steps, num_samples=100, mode="outd
                 if not args.use_ddim
                 else model.diffusion.ddim_sample_loop
             )
-            
+
             sample = sample_fn(
                 model.generative_model,
                 (
@@ -129,6 +197,15 @@ def conditional_sampling(args, model, loader, steps, num_samples=100, mode="outd
                 clip_denoised=args.clip_denoised,
                 model_kwargs={},
             )
+
+        # Keep tensor version for FID (normalize to [0, 1])
+        sample_for_fid = ((sample + 1) / 2).clamp(0, 1)
+        all_images_tensor.append(sample_for_fid.cpu())
+
+        # Keep conditioning tensor for FID
+        x_set_flat = x_set.view(-1, args.in_channels, args.image_size, args.image_size)
+        x_set_for_fid = ((x_set_flat + 1) / 2).clamp(0, 1)
+        all_cond_tensor.append(x_set_for_fid.cpu())
 
         sample = ((sample + 1) * 127.5).clamp(0, 255).to(th.uint8)
         sample = sample.permute(0, 2, 3, 1).contiguous()
@@ -149,6 +226,51 @@ def conditional_sampling(args, model, loader, steps, num_samples=100, mode="outd
 
     arr_cond = np.concatenate(all_conditioning_images, axis=0)
     arr_cond = arr_cond[: num_samples]
+
+    # Calculate FID
+    try:
+        logger.log("Calculating FID...")
+        inception_model = get_inception_model(args.device)
+
+        # Concatenate tensors
+        gen_images = th.cat(all_images_tensor, dim=0)[:num_samples]
+        real_images = th.cat(all_cond_tensor, dim=0)[:num_samples]
+
+        # Get activations
+        gen_acts = get_activations(gen_images, inception_model, device=args.device)
+        real_acts = get_activations(real_images, inception_model, device=args.device)
+
+        # Calculate FID
+        fid_value = calculate_fid(real_acts, gen_acts)
+        logger.log(f"FID ({mode}): {fid_value:.4f}")
+
+        # Log FID to wandb
+        logger.logkv_wb(f"fid_{mode}", fid_value, int(steps))
+    except Exception as e:
+        logger.log(f"FID calculation failed: {e}")
+        fid_value = -1
+
+    # Log generated images to wandb
+    try:
+        logger.log("Logging images to wandb...")
+        # Create a grid of images: conditioning set + generated samples
+        num_log_images = min(16, len(arr))
+        wandb_images = []
+
+        for i in range(num_log_images):
+            # Get conditioning image and generated image
+            cond_img = arr_cond[i]  # (H, W, C)
+            gen_img = arr[i]        # (H, W, C)
+
+            # Create side-by-side comparison
+            combined = np.concatenate([cond_img, gen_img], axis=1)
+            wandb_images.append(wandb.Image(combined, caption=f"Cond | Gen #{i}"))
+
+        # Log to wandb
+        wandb.log({f"samples_{mode}": wandb_images}, step=int(steps))
+        logger.log(f"Logged {num_log_images} images to wandb")
+    except Exception as e:
+        logger.log(f"Wandb image logging failed: {e}")
 
     # if dist.get_rank() == 0:
     shape_str = "x".join([str(x) for x in arr.shape])
